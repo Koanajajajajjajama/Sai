@@ -1,4 +1,4 @@
-"""Local-first image location analysis service. No uploads are persisted."""
+"""GeoLens AI: private, account-scoped image analysis."""
 import base64, io, json, math, os, re, time, threading, warnings, secrets, binascii
 from pathlib import Path
 from datetime import date
@@ -19,36 +19,41 @@ from xml.sax.saxutils import escape
 
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/'.env')
-MAX_BYTES=20*1024*1024
-Image.MAX_IMAGE_PIXELS=40_000_000
+MAX_BYTES=int(os.getenv("MAX_UPLOAD_MB","25"))*1024*1024
+Image.MAX_IMAGE_PIXELS=int(os.getenv("MAX_IMAGE_PIXELS","50000000"))
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
 app=FastAPI(title='Image Location Tracker', docs_url=None, redoc_url=None, openapi_url=None)
 HOSTED=bool(os.getenv('RENDER_EXTERNAL_HOSTNAME') or os.getenv('GEOLENS_HOSTED')=='1')
 HOSTS=['localhost','127.0.0.1','[::1]']
 HOSTS.extend(h.strip() for h in (os.getenv('RENDER_EXTERNAL_HOSTNAME','')+','+os.getenv('GEOLENS_ALLOWED_HOSTS','')).split(',') if h.strip())
-if HOSTED and (not os.getenv('GEOLENS_PASSWORD') or len(os.environ['GEOLENS_PASSWORD'])<16):
-    raise RuntimeError('Hosted deployment requires GEOLENS_PASSWORD of at least 16 characters.')
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=HOSTS)
 
-def authorized(header):
-    try:
-        scheme, token=header.split(' ',1)
-        if scheme.lower()!='basic': return False
-        user,password=base64.b64decode(token,validate=True).split(b':',1)
-        return secrets.compare_digest(user,os.getenv('GEOLENS_USERNAME','geolens').encode()) & secrets.compare_digest(password,os.getenv('GEOLENS_PASSWORD','').encode())
-    except (ValueError, binascii.Error): return False
-
-MultiPartParser.spool_max_size=MAX_BYTES+1024
+MultiPartParser.spool_max_size=1024*1024
 app.mount('/static', StaticFiles(directory=ROOT/'static'), name='static')
 LABELS={'gps':'VERIFIED GPS LOCATION','ai':'AI-ESTIMATED LOCATION','manual':'USER-PROVIDED LOCATION','none':'LOCATION NOT AVAILABLE'}
 
 @app.middleware('http')
 async def privacy_headers(request: Request, call_next):
-    if HOSTED and request.url.path!='/healthz' and not authorized(request.headers.get('authorization','')):
-        return Response('Private GeoLens: sign in to continue.',status_code=401,headers={'WWW-Authenticate':'Basic realm="GeoLens", charset="UTF-8"','Cache-Control':'no-store'})
+    from platform_core import current_user, public_route, rate_request
+    from starlette.concurrency import run_in_threadpool
+    request.state.user=await run_in_threadpool(current_user,request.cookies.get('geolens_session','')) if request.cookies.get('geolens_session') else None
+    if not public_route(request.url.path) and not request.state.user:
+        return Response('Authentication required.',status_code=401,headers={'Cache-Control':'no-store'})
+    if HOSTED and request.url.path in ('/api/ai','/api/place','/api/reverse','/api/analyze','/api/report'):
+        return Response('Use the authenticated job and report API.',status_code=410)
+    if request.method in ('POST','DELETE','PATCH') and not rate_request(request):
+        return Response('Too many requests. Please try again later.',status_code=429)
     # Reject cross-origin browser mutations, including DNS-rebinding host tricks on local deployments.
-    if request.method == 'POST':
+    if request.method in ('POST','DELETE','PATCH'):
         try:
-            if int(request.headers.get('content-length','0')) > MAX_BYTES+1024*1024:
+            if request.url.path=='/api/jobs' and not request.headers.get('content-length'):
+                return Response('Content-Length required',status_code=411)
+            limit=MAX_BYTES+1024*1024 if request.url.path in ('/api/jobs','/api/analyze','/api/ai') else 5*1024*1024 if request.url.path=='/api/report' else 64*1024
+            if int(request.headers.get('content-length','0')) > limit:
                 return Response('Request too large',status_code=413)
         except ValueError:
             return Response('Invalid Content-Length',status_code=400)
@@ -71,11 +76,11 @@ async def privacy_headers(request: Request, call_next):
 def health(): return {'status':'ok'}
 
 @app.get('/')
-def index(): return FileResponse(ROOT/'templates/index.html')
+def index(request:Request): return FileResponse(ROOT/('templates/index.html' if request.state.user else 'templates/login.html'))
 
 @app.get('/api/config')
 def config():
-    return {'ai':bool(os.getenv('OPENAI_API_KEY')), 'geocoder':bool(os.getenv('GEOCODER_URL')), 'max_mb':20}
+    return {'ai':bool(os.getenv('OPENAI_API_KEY')), 'geocoder':bool(os.getenv('GEOCODER_URL')), 'max_mb':MAX_BYTES//(1024*1024)}
 
 def text_value(v):
     if isinstance(v,bytes): v=v.decode('utf-8','replace')
@@ -118,15 +123,15 @@ def gps_metadata(g):
     return {'latitude':lat,'longitude':lon,'altitude_m':alt,'timestamp_utc':timestamp,'direction_deg':direction,'direction_ref':direction_ref}
 
 def decode(raw):
-    if not raw or len(raw)>MAX_BYTES: raise HTTPException(413,'Image must be 20 MB or smaller.')
+    if not raw or len(raw)>MAX_BYTES: raise HTTPException(413,'Image exceeds the configured upload size.')
     try:
         im=Image.open(io.BytesIO(raw))
-        if im.format not in ('JPEG','PNG','WEBP','TIFF','HEIF','HEIC'): raise ValueError('Unsupported format')
-        if im.width * im.height > 40_000_000: raise ValueError('Image exceeds pixel limit')
+        if im.format not in ('JPEG','PNG','WEBP','TIFF','HEIF','HEIC','BMP'): raise ValueError('Unsupported format')
+        if im.width * im.height > Image.MAX_IMAGE_PIXELS: raise ValueError('Image exceeds pixel limit')
         im.load()
         return im
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(400,'Unsupported, oversized or damaged image. Use JPEG, PNG, WebP or TIFF.') from exc
+        raise HTTPException(400,'Unsupported, oversized or damaged image. Use JPEG, PNG, WebP, HEIC, BMP or TIFF.') from exc
 
 def inspect_image(raw, filename):
     gps=None; camera={}; notes=[]
@@ -151,7 +156,7 @@ def inspect_image(raw, filename):
     method='gps' if gps else 'none'
     explanation=('Coordinates were read directly from valid EXIF GPS fields. Metadata can be edited; this does not authenticate the actual capture location.' if gps else 'No valid embedded GPS coordinates were found. Optional visual analysis or a manual location can be used.')
     preview_data=None
-    if im.format=='TIFF':
+    if im.format in ('TIFF','HEIF','HEIC','BMP'):
         try:
             thumb=ImageOps.exif_transpose(im).convert('RGB'); thumb.thumbnail((1000,1000)); preview=io.BytesIO(); thumb.save(preview,'JPEG',quality=85); preview_data='data:image/jpeg;base64,'+base64.b64encode(preview.getvalue()).decode()
         except Exception: notes.append('Image preview could not be generated.')
@@ -282,3 +287,7 @@ def report(payload:dict):
     except Exception: story.append(p('Map preview unavailable. Coordinates or place information above remain the report reference.','SmallInfo'))
     SimpleDocTemplate(buf,pagesize=(595.28,841.89),rightMargin=45,leftMargin=45,topMargin=42,bottomMargin=42).build(story)
     return Response(buf.getvalue(),media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="location-report.pdf"'})
+
+
+from platform_core import install
+install(app, ROOT, HOSTED, MAX_BYTES, inspect_image, read_upload, reverse, place, report, validated_point)
