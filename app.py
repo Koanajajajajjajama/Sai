@@ -52,7 +52,7 @@ async def privacy_headers(request: Request, call_next):
         try:
             if request.url.path=='/api/jobs' and not request.headers.get('content-length'):
                 return Response('Content-Length required',status_code=411)
-            limit=MAX_BYTES+1024*1024 if request.url.path in ('/api/jobs','/api/analyze','/api/ai') else 5*1024*1024 if request.url.path=='/api/report' else 64*1024
+            limit=MAX_BYTES+1024*1024 if request.url.path in ('/api/jobs','/api/analyze','/api/ai') else 3*1024*1024 if request.url.path=='/api/me/avatar' else 5*1024*1024 if request.url.path=='/api/report' else 64*1024
             if int(request.headers.get('content-length','0')) > limit:
                 return Response('Request too large',status_code=413)
         except ValueError:
@@ -66,17 +66,24 @@ async def privacy_headers(request: Request, call_next):
     response.headers['Cache-Control']='no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='strict-origin-when-cross-origin'
-    response.headers['Permissions-Policy']='geolocation=(), camera=(), microphone=()'
+    response.headers['Permissions-Policy']='geolocation=(), camera=(self), microphone=()'
     response.headers['X-Frame-Options']='DENY'
+    response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https://tile.openstreetmap.org https://cdn.jsdelivr.net; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     response.headers['X-Robots-Tag']='noindex, nofollow'
     if HOSTED: response.headers['Strict-Transport-Security']='max-age=31536000'
     return response
 
 @app.get('/healthz')
-def health(): return {'status':'ok'}
+def health():
+    from platform_core import engine
+    from sqlalchemy import text
+    try:
+        with engine.connect() as c:c.execute(text('SELECT 1'))
+        return {'status':'ok'}
+    except Exception: return Response('Database unavailable',status_code=503)
 
 @app.get('/')
-def index(request:Request): return FileResponse(ROOT/('templates/index.html' if request.state.user else 'templates/login.html'))
+def index(request:Request): return FileResponse(ROOT/('templates/index.html' if request.state.user and request.query_params.get('mode') not in ('verify','reset','forgot') else 'templates/login.html'))
 
 @app.get('/api/config')
 def config():

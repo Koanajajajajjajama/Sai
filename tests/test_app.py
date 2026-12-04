@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import app as service
 
 client=TestClient(service.app,base_url="http://localhost")
+assert client.post("/api/auth/register",json={"name":"Regression","email":"regression@example.test","password":"test-password-12345","confirm":"test-password-12345"}).status_code==200
 
 def make_photo(gps=None,fmt='JPEG',corrupt=False):
     im=Image.new('RGB',(320,200),'#b6d2de'); d=ImageDraw.Draw(im); d.rectangle((40,85,270,185),fill='#c5aa8c'); d.rectangle((130,30,180,185),fill='#886f52')
@@ -72,11 +73,11 @@ def test_pdf_export():
 def test_cross_origin_blocked():
     res=client.post('/api/reverse',json={},headers={'Origin':'https://other.example'});assert res.status_code==403
 
-def test_hosted_login(monkeypatch):
+def test_hosted_protection(monkeypatch):
     monkeypatch.setattr(service,'HOSTED',True)
-    monkeypatch.setenv('GEOLENS_PASSWORD','test-password-123456789')
-    assert client.get('/healthz').status_code==200
-    assert client.get('/').status_code==401
-    assert client.get('/',auth=('geolens','wrong')).status_code==401
-    assert client.get('/',auth=('geolens','test-password-123456789')).status_code==200
-    assert client.post('/api/analyze',files={'file':('test.jpg',make_photo(),'image/jpeg')}).status_code==401
+    guest=TestClient(service.app,base_url='http://localhost')
+    assert guest.get('/healthz').status_code==200
+    assert guest.get('/').status_code==200
+    assert 'Welcome back' in guest.get('/').text
+    assert guest.get('/api/jobs').status_code==401
+    assert client.post('/api/analyze',files={'file':('test.jpg',make_photo(),'image/jpeg')}).status_code==410

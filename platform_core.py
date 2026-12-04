@@ -11,7 +11,7 @@ from argon2.exceptions import VerificationError, InvalidHashError
 from fastapi import Request, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import FileResponse, Response, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
-from PIL import Image, ImageOps, ImageStat
+from PIL import Image, ImageOps, ImageStat, ImageFilter
 
 HOSTED=bool(os.getenv('RENDER_EXTERNAL_HOSTNAME') or os.getenv('GEOLENS_HOSTED')=='1')
 url=os.getenv('DATABASE_URL') or 'sqlite:///geolens.db'
@@ -20,7 +20,7 @@ if url.startswith('postgres://'): url=url.replace('postgres://','postgresql+psyc
 if url.startswith('postgresql://'): url=url.replace('postgresql://','postgresql+psycopg://',1)
 engine=create_engine(url,pool_pre_ping=True, **({'connect_args':{'check_same_thread':False}} if url.startswith('sqlite') else {'pool_size':2,'max_overflow':2}))
 meta=MetaData()
-users=Table('gl_users',meta,Column('id',String(64),primary_key=True),Column('email',String(254),unique=True,nullable=False),Column('name',String(120),nullable=False),Column('password',Text,nullable=False),Column('verified',Integer,nullable=False,default=0),Column('created',Integer,nullable=False))
+users=Table('gl_users',meta,Column('id',String(64),primary_key=True),Column('email',String(254),unique=True,nullable=False),Column('name',String(120),nullable=False),Column('password',Text,nullable=False),Column('verified',Integer,nullable=False,default=0),Column('avatar',Text,nullable=False,default=''),Column('created',Integer,nullable=False))
 sessions=Table('gl_sessions',meta,Column('token',String(64),primary_key=True),Column('user_id',String(64),ForeignKey('gl_users.id'),index=True,nullable=False),Column('expires',Integer,nullable=False))
 tokens=Table('gl_tokens',meta,Column('token',String(64),primary_key=True),Column('user_id',String(64),ForeignKey('gl_users.id'),nullable=False),Column('kind',String(16),nullable=False),Column('expires',Integer,nullable=False))
 jobs=Table('gl_jobs',meta,Column('id',String(64),primary_key=True),Column('user_id',String(64),ForeignKey('gl_users.id'),index=True,nullable=False),Column('created',Integer,nullable=False),Column('filename',String(200),nullable=False),Column('status',String(32),nullable=False),Column('result',Text,nullable=False),Column('preview',Text,nullable=False))
@@ -38,7 +38,7 @@ def password_ok(s): return 12<=len(s)<=128
 def current_user(t):
     if not t or len(t)>128: return None
     with engine.connect() as c:
-        row=c.execute(select(users.c.id,users.c.name,users.c.email,users.c.verified).join(sessions,sessions.c.user_id==users.c.id).where(sessions.c.token==digest(t),sessions.c.expires>now())).mappings().first()
+        row=c.execute(select(users.c.id,users.c.name,users.c.email,users.c.verified,users.c.avatar).join(sessions,sessions.c.user_id==users.c.id).where(sessions.c.token==digest(t),sessions.c.expires>now())).mappings().first()
         return dict(row) if row else None
 def uid(req): return req.state.user['id']
 def check_password(h,p):
@@ -131,7 +131,9 @@ def preview_image(raw):
     preview='data:image/jpeg;base64,'+base64.b64encode(p.getvalue()).decode()
     small=thumb.quantize(colors=5).convert('RGB'); counts=sorted(small.getcolors(256) or [],reverse=True)
     palette=['#%02x%02x%02x'%tuple(c) for n,c in counts[:5]]
-    return data,preview,palette
+    gray=thumb.convert('L'); sharp=ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES)).stddev[0]
+    quality={'brightness_0_255':round(ImageStat.Stat(gray).mean[0],1),'thumbnail_edge_variation':round(sharp,1),'note':'Measured on resized preview; not a definitive quality rating.'}
+    return data,preview,palette,quality
 def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,report,validated_point):
     @app.get('/login')
     @app.get('/register')
@@ -195,6 +197,19 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
         if not 1<=len(name)<=120:raise HTTPException(400,'Enter a valid name.')
         with engine.begin() as c:c.execute(update(users).where(users.c.id==uid(req)).values(name=name))
         return {'ok':True}
+    @app.post('/api/me/avatar')
+    async def avatar(req:Request,file:UploadFile=File(...)):
+        raw=await file.read(2*1024*1024+1);await file.close()
+        if len(raw)>2*1024*1024:raise HTTPException(413,'Profile image limit is 2 MB.')
+        try:
+            im=Image.open(io.BytesIO(raw))
+            if im.width*im.height>8_000_000:raise ValueError()
+            im.thumbnail((128,128));im=ImageOps.exif_transpose(im).convert('RGB')
+            out=io.BytesIO();im.save(out,'JPEG',quality=75)
+            data='data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode()
+        except Exception:raise HTTPException(400,'Invalid profile picture.')
+        with engine.begin() as c:c.execute(update(users).where(users.c.id==uid(req)).values(avatar=data))
+        return {'ok':True}
     @app.delete('/api/me')
     def remove_account(req:Request,payload:dict):
         user=uid(req)
@@ -209,7 +224,7 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
         try:
             store(jid,status='metadata')
             result=inspect_image(raw,filename);result.pop('preview_data',None)
-            vision_image,preview,palette=preview_image(raw);result['colors']=palette
+            vision_image,preview,palette,quality=preview_image(raw);result['colors']=palette;result['quality']=quality
             result['image']['orientation']='landscape' if result['image']['width']>result['image']['height'] else 'portrait' if result['image']['width']<result['image']['height'] else 'square'
             result['warnings']=list(result.get('warnings',[]));store(jid,result=json.dumps(result),preview=preview)
             if not consent:result['warnings'].append('External AI processing not consented to; metadata only.')
@@ -224,7 +239,7 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
                     if not result['gps'] and v['locations'] and v['locations'][0]['confidence']>=85:
                         best=v['locations'][0];result.update(method='ai',label='AI-ESTIMATED LOCATION',location={k:best[k] for k in ('landmark','city','state','country')},confidence=best['confidence'],explanation=best['evidence'])
                 except Exception:result['warnings'].append('AI provider unavailable or quota/billing error. No AI results were fabricated.')
-            if geo and (result['gps'] or result['method']=='ai'):
+            if geo and (result['gps'] or result['method']=='ai') and charge_quota('geocode',100):
                 store(jid,status='geocoding')
                 try:
                     if result['gps']:
@@ -237,7 +252,7 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
                 except Exception:result['warnings'].append('Address lookup unavailable; existing evidence preserved.')
             result['duration_seconds']=round(time.monotonic()-started,3)
             store(jid,status='partial' if result['warnings'] else 'complete',result=json.dumps(result),preview=preview)
-            if notify and user['verified']:send_email(user['email'],'GeoLens AI analysis finished','Your private image analysis is ready. Sign in to view your results.')
+            if notify and user['verified'] and job_row(user['id'],jid):send_email(user['email'],'GeoLens AI analysis finished','Your private image analysis is ready. Sign in to view your results.')
         except Exception:
             store(jid,status='failed',result=json.dumps({'warnings':['Image could not be decoded or processed. Check the file format and size.']}))
         finally:worker.release()
@@ -251,6 +266,7 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
             with engine.begin() as c:
                 count=c.execute(select(func.count()).select_from(jobs).where(jobs.c.user_id==user['id'])).scalar_one()
                 if count>=100:raise HTTPException(429,'History limit reached. Delete older analyses.')
+                if c.execute(select(func.count()).select_from(jobs)).scalar_one()>=int(os.getenv('MAX_STORED_JOBS','3000')):raise HTTPException(429,'Demo storage limit reached.')
                 jid=token();c.execute(insert(jobs).values(id=jid,user_id=user['id'],created=now(),filename=filename,status='queued',result='{}',preview=''))
             tasks.add_task(process,jid,raw,filename,user,ai,geo,notify)
             return {'id':jid,'status':'queued'}
@@ -265,6 +281,21 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
         r=job_row(uid(req),jid)
         if not r:raise HTTPException(404,'Analysis not found.')
         return public_job(r)
+    @app.patch('/api/jobs/{jid}/location')
+    def manual_location(req:Request,jid:str,payload:dict):
+        row=job_row(uid(req),jid)
+        if not row:raise HTTPException(404,'Analysis not found.')
+        if row['status'] in ('queued','metadata','vision','geocoding'):raise HTTPException(409,'Wait for processing to finish.')
+        loc={k:str(payload.get(k,'')).strip()[:100] for k in ('city','state','country')}
+        if not loc['country']:raise HTTPException(400,'Enter a country.')
+        result=json.loads(row['result']);result['recorded_location']=result.get('recorded_location') or result.get('location',{})
+        result.update(method='manual',label='USER-PROVIDED LOCATION',location=loc,confidence=None,map_location=None,explanation='User-provided correction. Original GPS metadata is retained when available.')
+        if payload.get('consent') is True and os.getenv('GEOCODER_URL'):
+            if not charge_quota('geocode',100):raise HTTPException(429,'Daily geocoding limit reached.')
+            try: result['map_location']=place({'consent':True,**loc})['map_location']
+            except Exception:result.setdefault('warnings',[]).append('Manual place could not be mapped unambiguously.')
+        store(jid,result=json.dumps(result))
+        return {'ok':True}
     @app.delete('/api/jobs/{jid}')
     def remove(req:Request,jid:str):
         with engine.begin() as c:c.execute(delete(jobs).where(jobs.c.user_id==uid(req),jobs.c.id==jid))
