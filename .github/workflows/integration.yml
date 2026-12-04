@@ -1,0 +1,41 @@
+name: GeoLens browser and PostgreSQL integration
+on:
+  push:
+    branches: [geolens-v3-qa]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: geolens_ci
+          POSTGRES_PASSWORD: ci_test_only
+          POSTGRES_DB: geolens_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U geolens_ci -d geolens_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt playwright
+      - run: python -m pytest -q
+        env:
+          GL_CI_POSTGRES_URL: postgresql://geolens_ci:ci_test_only@127.0.0.1:5432/geolens_ci
+      - run: python -m playwright install chromium --with-deps
+      - run: python qa/browser_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geolens-ui-screenshots
+          path: qa/screenshots/
+          retention-days: 7
