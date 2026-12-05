@@ -45,6 +45,12 @@ def analyze(image,has_gps):
         g["colors"]=list(dict.fromkeys(g["colors"]+color(im[y1:y2,x1:x2])))[:6]
     gray=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
     face=cv2.CascadeClassifier(cv2.data.haarcascades+"haarcascade_frontalface_default.xml")
-    faces=face.detectMultiScale(gray,1.15,5,minSize=(30,30))
+    faces=face.detectMultiScale(gray,scaleFactor=1.1,minNeighbors=8,minSize=(40,40))
+    # Suppress overlapping face candidates, retaining the larger region.
+    unique=[]
+    for x,y,fw,fh in sorted(faces,key=lambda b:int(b[2])*int(b[3]),reverse=True):
+        if any(max(0,min(x+fw,a+aw)-max(x,a))*max(0,min(y+fh,b+ah)-max(y,b)) > 0.45*min(fw*fh,aw*ah) for a,b,aw,ah in unique):continue
+        unique.append((x,y,fw,fh))
+    faces=unique
     description=", ".join(str(g["count"])+" "+g["label"] for g in groups.values()) or "No supported object detected above the model threshold."
     return {"detections":detections,"objects":list(groups.values()),"ocr":[],"face_count":len(faces),"face_notes":"Approximate frontal-face count; no identification.","scene":"Image analysis: "+description+". Dominant image colors: "+", ".join(color(im))+". Full scene classification is not available in this model.","landmarks":[],"locations":[],"provider":"Local MobileNet SSD","confidence_type":"Limited to 20 trained object classes; OCR and visual landmark geolocation are not supported."}
