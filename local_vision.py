@@ -34,16 +34,17 @@ def analyze(image,has_gps):
     h,w=im.shape[:2]
     with LOCK:
         net=model();net.setInput(cv2.dnn.blobFromImage(cv2.resize(im,(300,300)),0.007843,(300,300),127.5));out=net.forward()
-    groups={}
+    groups={}; detections=[]
     for det in out[0,0]:
         score=float(det[2]);idx=int(det[1])
         if score<0.55 or not 0<idx<len(LABELS):continue
         x1,y1,x2,y2=(det[3:7]*np.array([w,h,w,h])).astype(int)
         x1,x2=max(0,x1),min(w,x2);y1,y2=max(0,y1),min(h,y2)
         if x2<=x1 or y2<=y1:continue
-        label=LABELS[idx];g=groups.setdefault(label,{"label":label,"count":0,"colors":[]});g["count"]+=1
+        label=LABELS[idx];detections.append({"label":label,"score":round(score,3),"box":[round(x1/w,4),round(y1/h,4),round(x2/w,4),round(y2/h,4)]});g=groups.setdefault(label,{"label":label,"count":0,"colors":[]});g["count"]+=1
         g["colors"]=list(dict.fromkeys(g["colors"]+color(im[y1:y2,x1:x2])))[:6]
     gray=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
     face=cv2.CascadeClassifier(cv2.data.haarcascades+"haarcascade_frontalface_default.xml")
     faces=face.detectMultiScale(gray,1.15,5,minSize=(30,30))
-    return {"objects":list(groups.values()),"ocr":[],"face_count":len(faces),"face_notes":"Approximate frontal-face count; no identification.","scene":"Detected categories: "+(", ".join(groups) or "none above threshold")+". Full scene classification is not available in this model.","landmarks":[],"locations":[],"provider":"Local MobileNet SSD","confidence_type":"Limited to 20 trained object classes; OCR and visual landmark geolocation are not supported."}
+    description=", ".join(str(g["count"])+" "+g["label"] for g in groups.values()) or "No supported object detected above the model threshold."
+    return {"detections":detections,"objects":list(groups.values()),"ocr":[],"face_count":len(faces),"face_notes":"Approximate frontal-face count; no identification.","scene":"Image analysis: "+description+". Dominant image colors: "+", ".join(color(im))+". Full scene classification is not available in this model.","landmarks":[],"locations":[],"provider":"Local MobileNet SSD","confidence_type":"Limited to 20 trained object classes; OCR and visual landmark geolocation are not supported."}
