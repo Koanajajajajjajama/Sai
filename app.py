@@ -172,7 +172,7 @@ def inspect_image(raw, filename):
 async def read_upload(file):
     raw=await file.read(MAX_BYTES+1)
     await file.close()
-    if len(raw)>MAX_BYTES: raise HTTPException(413,'Image must be 20 MB or smaller.')
+    if len(raw)>MAX_BYTES: raise HTTPException(413,f'Image must be {MAX_BYTES//(1024*1024)} MB or smaller.')
     return raw
 
 @app.post('/api/analyze')
