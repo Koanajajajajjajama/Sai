@@ -238,8 +238,13 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
         started=time.monotonic();result={};preview=''
         try:
             store(jid,status='metadata')
-            result=inspect_image(raw,filename);result.pop('preview_data',None)
-            vision_image,preview,palette,quality=preview_image(raw);result['colors']=palette;result['quality']=quality
+            vision_image,preview,palette,quality=preview_image(raw)
+            result={'colors':palette,'quality':quality}
+            store(jid,result=json.dumps(result),preview=preview)
+            try:
+                metadata=inspect_image(raw,filename);metadata.pop('preview_data',None);result.update(metadata)
+            except Exception:
+                im=Image.open(io.BytesIO(raw));result.update(image={'width':im.width,'height':im.height,'format':im.format,'bytes':len(raw)},gps=None,method='none',location={},camera={},warnings=['Metadata parsing failed; pixel analysis remains available.'])
             sample=Image.open(io.BytesIO(base64.b64decode(preview.split(',',1)[1]))).convert('RGB');sample.thumbnail((240,240));quant=sample.quantize(colors=8).convert('RGB');total=sample.width*sample.height
             result['color_distribution']=[{'hex':'#%02x%02x%02x'%rgb,'percentage':round(100*n/total,2)} for n,rgb in sorted(quant.getcolors(256) or [],reverse=True)]
             result['image']['orientation']='landscape' if result['image']['width']>result['image']['height'] else 'portrait' if result['image']['width']<result['image']['height'] else 'square'
