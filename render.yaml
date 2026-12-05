@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: geolens-sai
+    runtime: python
+    plan: free
+    region: singapore
+    branch: geolens-v3-development
+    autoDeployTrigger: commit
+    buildCommand: pip install -r requirements.txt && python -m pytest -q
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log --limit-concurrency 12
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATABASE_URL
+        fromDatabase:
+          name: geolens-demo-db
+          property: connectionString
+      - key: GEOLENS_HOSTED
+        value: "1"
+      - key: PUBLIC_BASE_URL
+        value: https://geolens-sai.onrender.com
+      - key: ALLOW_UNVERIFIED_AI
+        value: "0"
+      - key: AI_DAILY_LIMIT
+        value: "10"
+      - key: AI_USER_DAILY_LIMIT
+        value: "3"
+      - key: MAX_UPLOAD_MB
+        value: "25"
+      - key: MAX_IMAGE_PIXELS
+        value: "50000000"
