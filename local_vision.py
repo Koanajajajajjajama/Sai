@@ -27,6 +27,19 @@ def color(crop):
     im=Image.fromarray(cv2.cvtColor(crop,cv2.COLOR_BGR2RGB));im.thumbnail((80,80))
     q=im.quantize(colors=3).convert("RGB")
     return ["#%02x%02x%02x"%tuple(rgb) for count,rgb in sorted(q.getcolors(256),reverse=True)]
+def detect_faces(im):
+    root=Path(os.getenv("GL_MODEL_DIR","/tmp/geolens-model"));root.mkdir(parents=True,exist_ok=True)
+    dest=root/"face_detection_yunet_2023mar.onnx"
+    with LOCK:
+        if not dest.exists():
+            with urllib.request.urlopen("https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",timeout=20) as response:
+                data=response.read(2*1024*1024)
+            tmp=dest.with_suffix(".tmp");tmp.write_bytes(data);tmp.replace(dest)
+        h,w=im.shape[:2];scale=min(1,640/max(h,w));small=cv2.resize(im,(max(1,int(w*scale)),max(1,int(h*scale))))
+        detector=cv2.FaceDetectorYN.create(str(dest),"",(small.shape[1],small.shape[0]),0.85,0.3,5000)
+        _,faces=detector.detect(small)
+        return 0 if faces is None else len(faces)
+
 def analyze(image,has_gps):
     raw=base64.b64decode(image.split(",",1)[1]);im=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
     if im is None:raise ValueError("Invalid image")
@@ -52,5 +65,10 @@ def analyze(image,has_gps):
         if any(max(0,min(x+fw,a+aw)-max(x,a))*max(0,min(y+fh,b+ah)-max(y,b)) > 0.45*min(fw*fh,aw*ah) for a,b,aw,ah in unique):continue
         unique.append((x,y,fw,fh))
     faces=unique
+    face_note="Approximate frontal-face count (Haar fallback)."
+    try:
+        face_count=detect_faces(im);face_note="YuNet neural face detection, confidence threshold 85%."
+    except Exception:
+        face_count=len(faces)
     description=", ".join(str(g["count"])+" "+g["label"] for g in groups.values()) or "No supported object detected above the model threshold."
-    return {"detections":detections,"objects":list(groups.values()),"ocr":[],"face_count":len(faces),"face_notes":"Approximate frontal-face count; no identification.","scene":"Image analysis: "+description+". Dominant image colors: "+", ".join(color(im))+". Full scene classification is not available in this model.","landmarks":[],"locations":[],"provider":"Local MobileNet SSD","confidence_type":"Limited to 20 trained object classes; OCR and visual landmark geolocation are not supported."}
+    return {"detections":detections,"objects":list(groups.values()),"ocr":[],"face_count":face_count,"face_notes":face_note,"scene":"Image analysis: "+description+". Dominant image colors: "+", ".join(color(im))+". Full scene classification is not available in this model.","landmarks":[],"locations":[],"provider":"Local MobileNet SSD","confidence_type":"Limited to 20 trained object classes; OCR and visual landmark geolocation are not supported."}
