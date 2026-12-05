@@ -240,6 +240,8 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
             store(jid,status='metadata')
             result=inspect_image(raw,filename);result.pop('preview_data',None)
             vision_image,preview,palette,quality=preview_image(raw);result['colors']=palette;result['quality']=quality
+            sample=Image.open(io.BytesIO(base64.b64decode(preview.split(',',1)[1]))).convert('RGB');sample.thumbnail((240,240));quant=sample.quantize(colors=8).convert('RGB');total=sample.width*sample.height
+            result['color_distribution']=[{'hex':'#%02x%02x%02x'%rgb,'percentage':round(100*n/total,2)} for n,rgb in sorted(quant.getcolors(256) or [],reverse=True)]
             result['image']['orientation']='landscape' if result['image']['width']>result['image']['height'] else 'portrait' if result['image']['width']<result['image']['height'] else 'square'
             result['warnings']=list(result.get('warnings',[]));store(jid,result=json.dumps(result),preview=preview)
             if not consent and not local_enabled():result['warnings'].append('External AI processing not consented to; metadata only.')
