@@ -274,8 +274,12 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
             result['duration_seconds']=round(time.monotonic()-started,3)
             store(jid,status='partial' if result['warnings'] else 'complete',result=json.dumps(result),preview=preview)
             if notify and user['verified'] and job_row(user['id'],jid):send_email(user['email'],'GeoLens AI analysis finished','Your private image analysis is ready. Sign in to view your results.')
-        except Exception:
-            store(jid,status='failed',result=json.dumps({'warnings':['Image could not be decoded or processed. Check the file format and size.']}))
+        except Exception as exc:
+            import logging
+            logging.getLogger('uvicorn.error').exception('GeoLens image processing failed')
+            message=str(exc.detail) if isinstance(exc,HTTPException) else 'Image processing failed ('+type(exc).__name__+').'
+            result.setdefault('warnings',[]).append(message)
+            store(jid,status='failed',result=json.dumps(result),preview=preview)
         finally:worker.release()
     @app.post('/api/jobs',status_code=202)
     async def submit(req:Request,tasks:BackgroundTasks,file:UploadFile=File(...),ai:bool=Form(False),geo:bool=Form(False),notify:bool=Form(False)):
