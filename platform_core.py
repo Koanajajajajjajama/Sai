@@ -238,7 +238,12 @@ def install(app,root,hosted,max_bytes,inspect_image,read_upload,reverse,place,re
                     result['ai_candidates']=v['locations']
                     if not result['gps'] and v['locations'] and v['locations'][0]['confidence']>=65:
                         best=v['locations'][0];result.update(method='ai',label='AI-ESTIMATED LOCATION',location={k:best[k] for k in ('landmark','city','state','country')},confidence=best['confidence'],explanation=best['evidence'])
-                except Exception:result['warnings'].append('AI provider unavailable or quota/billing error. No AI results were fabricated.')
+                except Exception as exc:
+                    import logging
+                    code=getattr(exc,'status_code',None)
+                    logging.getLogger('uvicorn.error').warning('GeoLens vision failure: type=%s status=%s',type(exc).__name__,code)
+                    reason={401:'AI API key rejected',403:'AI model access denied',429:'AI provider quota or rate limit reached',400:'AI request rejected',404:'AI model unavailable'}.get(code,'AI provider connection or response error')
+                    result['warnings'].append(reason+'. No AI results were fabricated.')
             if geo and (result['gps'] or result['method']=='ai') and charge_quota('geocode',100):
                 store(jid,status='geocoding')
                 try:
